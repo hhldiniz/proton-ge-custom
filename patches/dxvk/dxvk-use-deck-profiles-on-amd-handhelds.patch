@@ -1,0 +1,137 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] dxvk: Use the Steam Deck app profiles on other AMD
+ handhelds.
+
+DXVK only selects its Steam Deck profiles when SteamDeck=1 is set. Other
+handhelds built on AMD APUs (ROG Ally Z1/Z1 Extreme, Legion Go, ...)
+share the Deck's constraints but don't set it, so they get the desktop
+profile instead. For Fallout 4 that means no 60 FPS limit, although the
+game breaks above 60 FPS and the ROG Ally panel runs at 120 Hz.
+
+Once the adapters are known, and if every one of them is an AMD
+integrated GPU, apply the app's Deck profile too. Keys the profile
+doesn't set keep the regular app profile, and the user's dxvk.conf or
+DXVK_CONFIG still take precedence over both.
+---
+ src/dxvk/dxvk_instance.cpp | 35 ++++++++++++++++++++++++++++++++++-
+ src/dxvk/dxvk_instance.h   |  3 +++
+ src/util/config/config.cpp | 17 +++++++++++++++++
+ src/util/config/config.h   | 11 +++++++++++
+ 4 files changed, 65 insertions(+), 1 deletion(-)
+
+--- a/src/dxvk/dxvk_instance.cpp
++++ b/src/dxvk/dxvk_instance.cpp
+@@ -29,7 +29,9 @@ namespace dxvk {
+ 
+     wsi::init();
+ 
+-    m_config = Config::getUserConfig();
++    Config userConfig = Config::getUserConfig();
++
++    m_config = userConfig;
+     m_config.merge(Config::getAppConfig(env::getExePath()));
+     m_config.logOptions();
+ 
+@@ -58,6 +60,8 @@ namespace dxvk {
+ 
+     if (!initAdapters())
+       throw DxvkError("Failed to initialize DXVK.");
++
++    applyHandheldConfig(userConfig);
+   }
+   
+   
+@@ -367,6 +371,35 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkInstance::applyHandheldConfig(const Config& userConfig) {
++    // On the Deck itself, the Deck profiles were already selected
++    if (env::getEnvVar("SteamDeck") == "1")
++      return;
++
++    // Other handhelds (ROG Ally, Legion Go, ...) only have an AMD iGPU
++    // and share the Deck's constraints, e.g. a panel faster than 60 Hz
++    for (const auto& adapter : m_adapters) {
++      DxvkAdapterInfo info = adapter->info();
++
++      if (info.vendorId != uint32_t(DxvkGpuVendor::Amd)
++       || info.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
++        return;
++    }
++
++    Config appConfig;
++
++    if (!Config::getHandheldAppConfig(env::getExePath(), appConfig))
++      return;
++
++    // User options still take precedence over the built-in profile
++    m_config = userConfig;
++    m_config.merge(appConfig);
++    m_config.logOptions();
++
++    m_options = DxvkOptions(m_config);
++  }
++
++
+   std::vector<VkExtensionProperties*> DxvkInstance::getExtensionList(
+           DxvkInstanceExtensionInfo&              extensions) {
+     return {{
+--- a/src/dxvk/dxvk_instance.h
++++ b/src/dxvk/dxvk_instance.h
+@@ -219,6 +219,9 @@ namespace dxvk {
+ 
+     bool initAdapters();
+ 
++    void applyHandheldConfig(
++      const Config&                 userConfig);
++
+     static std::vector<VkExtensionProperties*> getExtensionList(
+             DxvkInstanceExtensionInfo& extensions);
+ 
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -1769,6 +1769,23 @@ namespace dxvk {
+   }
+ 
+ 
++  bool Config::getHandheldAppConfig(const std::string& appName, Config& config) {
++    const Config* deckConfig = findProfile(g_deckProfiles, appName);
++
++    if (!deckConfig)
++      return false;
++
++    Logger::info(str::format("AMD APU detected, found built-in Steam Deck config:"));
++
++    for (auto& pair : deckConfig->m_options)
++      Logger::info(str::format("  ", pair.first, " = ", pair.second));
++
++    config = *deckConfig;
++    config.merge(getAppConfig(appName));
++    return true;
++  }
++
++
+   Config Config::getUserConfig() {
+     Config config;
+ 
+--- a/src/util/config/config.h
++++ b/src/util/config/config.h
+@@ -94,6 +94,17 @@ namespace dxvk {
+      */
+     static Config getAppConfig(const std::string& appName);
+ 
++    /**
++     * \brief Retrieves Steam Deck options for an app on other handhelds
++     *
++     * Used on AMD handheld APUs where \c SteamDeck=1 is not set.
++     * \param [in] appName Name of the application
++     * \param [out] config The app's Deck options, followed by
++     *    its regular default options for any other key
++     * \returns \c true if the app has a Deck profile
++     */
++    static bool getHandheldAppConfig(const std::string& appName, Config& config);
++
+     /**
+      * \brief Retrieves user configuration
+      * 
