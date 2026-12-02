@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 2 Dec 2026 00:00:00 +0000
+Subject: [PATCH] vkd3d: Don't expose DXR by default on AMD APUs for
+ NO_DEFAULT_DXR_ON_DECK_AND_FRAME games.
+
+Some games (Persona 3 Reload, Hellblade, ...) turn ray tracing on by
+themselves whenever the device reports it, which runs at unplayable
+frame rates on handheld APUs. vkd3d-proton already hides DXR from them,
+but only when it recognises the Steam Deck or Steam Frame by device ID.
+
+Other AMD handhelds (ROG Ally Z1/Z1 Extreme, Legion Go, ...) also
+expose RT through RADV with an iGPU of the same class, and get RT
+enabled by default. Apply the same rule to every AMD integrated GPU.
+VKD3D_CONFIG=dxr still opts back in.
+
+---
+ libs/vkd3d/device_workarounds.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+--- a/libs/vkd3d/device_workarounds.c
++++ b/libs/vkd3d/device_workarounds.c
+@@ -560,16 +560,26 @@ static bool d3d12_device_is_steam_deck_or_frame(const struct d3d12_device *devic
+     return d3d12_device_is_steam_deck(device) || d3d12_device_is_steam_frame(device);
+ }
+ 
++/* AMD APUs in other handhelds (ROG Ally, Legion Go, ...) expose RT through RADV as the Deck
++ * does, and are just as unable to run it at playable frame rates. */
++static bool d3d12_device_is_amd_integrated(const struct d3d12_device *device)
++{
++    return device->device_info.properties2.properties.vendorID == VKD3D_VENDOR_ID_AMD &&
++            device->device_info.properties2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
++}
++
+ void d3d12_device_caps_override_application(struct d3d12_device *device)
+ {
+     /* Some games rely on certain features to be exposed before they let the primary feature
+      * be exposed. */
+     if (vkd3d_application_feature_override & VKD3D_APPLICATION_FEATURE_NO_DEFAULT_DXR_ON_DECK_AND_FRAME)
+     {
+-        /* For games which automatically enable RT even on Deck or Frame, leading to very poor performance by default. */
+-        if (d3d12_device_is_steam_deck_or_frame(device) && !VKD3D_CONFIG_FLAG_IS_SET(DXR))
++        /* For games which automatically enable RT even on Deck, Frame or other AMD APUs,
++         * leading to very poor performance by default. VKD3D_CONFIG=dxr opts back in. */
++        if ((d3d12_device_is_steam_deck_or_frame(device) || d3d12_device_is_amd_integrated(device)) &&
++                !VKD3D_CONFIG_FLAG_IS_SET(DXR))
+         {
+-            INFO("Disabling automatic enablement of DXR on Deck/Frame.\n");
++            INFO("Disabling automatic enablement of DXR on Deck/Frame/AMD APU.\n");
+             device->d3d12_caps.options5.RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+         }
+     }
