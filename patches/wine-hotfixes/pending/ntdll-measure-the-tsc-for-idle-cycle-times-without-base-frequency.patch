@@ -1,0 +1,75 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ntdll: Measure the TSC for idle cycle times without
+ cpufreq base_frequency.
+
+SystemProcessorIdleCycleTimeInformation (QueryIdleProcessorCycleTime)
+converts idle jiffies to TSC cycles with cpufreq's base_frequency. Only
+intel_pstate provides that file: with amd-pstate or acpi-cpufreq, which
+covers every AMD CPU, such as the ROG Ally's Z1 / Z1 Extreme, the
+conversion factor stays 0 and every processor reports 0 idle cycles,
+which reads as fully busy.
+
+When no base_frequency was found and the CPU has an invariant TSC,
+measure the TSC against CLOCK_MONOTONIC_RAW over 10 ms instead. This
+only happens on the first such query in a process, so other processes
+don't pay for it.
+---
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -1920,6 +1920,41 @@ static void init_tsc_frequency(void)
+         fclose( f );
+     }
+ }
++
++/* cpufreq only has base_frequency with intel_pstate. With amd-pstate or acpi-cpufreq, measure an
++ * invariant TSC against CLOCK_MONOTONIC_RAW instead, on the first query only, since it takes 10 ms. */
++static void init_tsc_frequency_fallback(void)
++{
++#if defined(__i386__) || defined(__x86_64__)
++    static const struct timespec wait = { 0, 10000000 };
++    unsigned long clk_tck = sysconf( _SC_CLK_TCK );
++    unsigned long long tsc_start, tsc_end;
++    struct timespec start, end;
++    unsigned int i, regs[4];
++    double ns, hz;
++
++    for (i = 0; i < MAXIMUM_PROCESSORS; ++i) if (tsc_from_jiffies[i]) return;
++
++    do_cpuid( 0x80000000, 0, regs );
++    if (regs[0] < 0x80000007) return;
++    do_cpuid( 0x80000007, 0, regs );
++    if (!(regs[3] & (1 << 8))) return;  /* no invariant TSC */
++
++    clock_gettime( CLOCK_MONOTONIC_RAW, &start );
++    tsc_start = __builtin_ia32_rdtsc();
++    nanosleep( &wait, NULL );
++    clock_gettime( CLOCK_MONOTONIC_RAW, &end );
++    tsc_end = __builtin_ia32_rdtsc();
++
++    ns = (end.tv_sec - start.tv_sec) * 1e9 + (end.tv_nsec - start.tv_nsec);
++    if (ns <= 0 || tsc_end <= tsc_start) return;
++    hz = (tsc_end - tsc_start) * 1e9 / ns;
++    if (hz < 1e8 || hz > 2e10) return;  /* 100 MHz .. 20 GHz */
++
++    TRACE( "measured TSC frequency %.0f Hz\n", hz );
++    for (i = 0; i < MAXIMUM_PROCESSORS; ++i) tsc_from_jiffies[i] = hz / clk_tck;
++#endif
++}
+ #else
+ 
+ static void init_tsc_frequency(void)
+@@ -3023,11 +3058,14 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
+ 
+ static void get_cpu_idle_cycle_times( ULONG64 *times )
+ {
++    static pthread_once_t tsc_fallback_once = PTHREAD_ONCE_INIT;
+     unsigned int index, host_index, count;
+     char line[256], name[32];
+     unsigned long long idle;
+     FILE *f;
+ 
++    pthread_once( &tsc_fallback_once, init_tsc_frequency_fallback );
++
+     memset( times, 0, peb->NumberOfProcessors * sizeof(*times) );
+     if (!(f = fopen( "/proc/stat", "r" ))) return;
+ 

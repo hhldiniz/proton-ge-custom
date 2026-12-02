@@ -506,6 +506,10 @@ apply_all_in_dir() {
     echo "WINE: -HOTFIX- atiadlxx: query amdgpu for the memory type, bandwidth and APUs"
     apply_patch "../patches/wine-hotfixes/pending/atiadlxx-query-amdgpu-for-memory-info-and-apus.patch"
 
+    # Idle cycle times were 0 on every CPU without intel_pstate's base_frequency (all AMD CPUs, ROG Ally).
+    echo "WINE: -HOTFIX- ntdll: measure the TSC for idle cycle times without cpufreq base_frequency"
+    apply_patch "../patches/wine-hotfixes/pending/ntdll-measure-the-tsc-for-idle-cycle-times-without-base-frequency.patch"
+
 ### END WINE HOTFIX/BACKPORT SECTION ###
 
 ### (2-6) WINE PENDING UPSTREAM SECTION ###
