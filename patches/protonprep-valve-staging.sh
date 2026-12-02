@@ -66,6 +66,7 @@ apply_all_in_dir() {
     echo "VKD3D-PROTON: clamp wave size for Silent Hill: Townfall (GPU hang on wave64-only AMD GPUs, #1014)"
     echo "VKD3D-PROTON: dxbc-spirv: upstream boolean evaluation cache and fixes from 2026-11-28 (Black Desert shader compile hang, #1008)"
     echo "VKD3D-PROTON: dxbc-spirv: upstream fix for the cache above, 05f37887 (shader miscompiles in 11-15, #1032)"
+    echo "VKD3D-PROTON: don't expose DXR by default on AMD APUs for games that auto-enable it (ROG Ally, Legion Go, as on Deck)"
     apply_all_in_dir "../patches/vkd3d-proton/"
     popd
 
