@@ -1,0 +1,412 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] atiadlxx: Query amdgpu for memory info and APUs.
+
+ADL2_Adapter_MemoryInfo_Get and ADL2_Adapter_MemoryInfo2_Get reported a
+fixed 256 GB/s and "GDDR6" for every AMD GPU, and MemoryInfo2 left
+iHyperMemorySize, iInvisibleMemorySize and iVisibleMemorySize
+uninitialized, so callers read whatever was in their buffer. On an APU
+such as the ROG Ally (LPDDR5, shared with the CPU) every value is wrong.
+ADL2_Adapter_ASICFamilyType_Get also always reported a discrete GPU,
+and ADL2_Graphics_Platform_Get always reported a desktop platform.
+
+Add a unix library that reads AMDGPU_INFO_DEV_INFO, as amd_ags_x64
+already does, and use it to report:
+
+- the memory type from vram_type, and the bandwidth computed with the
+  same formula as amd_ags_x64 (and Mesa), so ADL and AGS agree;
+- ADL_ASIC_INTEGRATED | ADL_ASIC_FUSION and GRAPHICS_PLATFORM_MOBILE for
+  APUs (AMDGPU_IDS_FLAGS_FUSION), as the old comment suggested.
+
+The structures are zeroed first, and all memory is reported as CPU
+visible. Without amdgpu (or if the device isn't found) the old values
+are kept. Also check adapter_index in ADL2_Adapter_ASICFamilyType_Get.
+---
+--- a/dlls/atiadlxx/Makefile.in
++++ b/dlls/atiadlxx/Makefile.in
+@@ -1,8 +1,12 @@
+ MODULE = atiadlxx.dll
++UNIXLIB = atiadlxx.so
++UNIX_CFLAGS = $(DRM_CFLAGS)
++UNIX_LIBS = $(DRM_LIBS) $(DRMAMDGPU_LIBS)
+ IMPORTS = user32 dxgi cfgmgr32
+ 
+ EXTRADLLFLAGS = -mno-cygwin -Wb,--prefer-native
+ 
+ SOURCES = \
+ 	atiadlxx_main.c \
++	unixlib.c \
+ 	dxvk_interfaces.idl \
+--- a/dlls/atiadlxx/atiadlxx_main.c
++++ b/dlls/atiadlxx/atiadlxx_main.c
+@@ -20,6 +20,7 @@
+ #include "dxgi1_6.h"
+ 
+ #include "dxvk_interfaces.h"
++#include "unixlib.h"
+ 
+ #define MAX_GPUS 64
+ #define VENDOR_AMD 0x1002
+@@ -37,6 +38,8 @@
+ #define ADL_DISPLAY_DISPLAYINFO_MASK 0x31fff
+ 
+ #define ADL_ASIC_DISCRETE    (1 << 0)
++#define ADL_ASIC_INTEGRATED  (1 << 1)
++#define ADL_ASIC_FUSION      (1 << 5)
+ #define ADL_ASIC_MASK        0xAF
+ 
+ #define ADL_MAX_PATH 256
+@@ -525,6 +528,60 @@ typedef struct adl_context
+ 
+ static ADL_CONTEXT_HANDLE default_ctx;
+ 
++#define ATIADLXX_CALL(func, args) WINE_UNIX_CALL( unix_ ## func, args )
++
++static INIT_ONCE unix_init_once = INIT_ONCE_STATIC_INIT;
++static BOOL unix_lib_initialized;
++
++static BOOL WINAPI init_unix_lib_once( INIT_ONCE *once, void *param, void **context )
++{
++    unix_lib_initialized = !__wine_init_unix_call() && !ATIADLXX_CALL( init, NULL );
++    return TRUE;
++}
++
++/* Ask amdgpu about the GPU: whether it is an APU, its memory type and its bandwidth. */
++static BOOL get_gpu_info( UINT32 device_id, struct get_gpu_info_params *params )
++{
++    InitOnceExecuteOnce( &unix_init_once, init_unix_lib_once, NULL, NULL );
++    if (!unix_lib_initialized) return FALSE;
++
++    memset( params, 0, sizeof(*params) );
++    params->device_id = device_id;
++    return !ATIADLXX_CALL( get_gpu_info, params );
++}
++
++/* AMDGPU_VRAM_TYPE_* */
++static const char *memory_type_name( UINT32 vram_type )
++{
++    static const char * const names[] =
++    {
++        "Unknown", "GDDR1", "DDR2", "GDDR3", "GDDR4", "GDDR5", "HBM", "DDR3", "DDR4", "GDDR6", "DDR5",
++        "LPDDR4", "LPDDR5",
++    };
++
++    return vram_type < ARRAY_SIZE(names) ? names[vram_type] : "Unknown";
++}
++
++/* Memory type and bandwidth in MB/s, falling back to the old fixed values when amdgpu can't tell. */
++static void get_memory_type_and_bandwidth( const struct gpu *gpu, char *type, long long *bandwidth )
++{
++    struct get_gpu_info_params params;
++
++    strcpy( type, "GDDR6" );
++    *bandwidth = 256000;
++
++    if (!get_gpu_info( gpu->dxgi_adapter_desc.DeviceId, &params )) return;
++    strcpy( type, memory_type_name( params.vram_type ) );
++    if (params.memory_bandwidth) *bandwidth = params.memory_bandwidth;
++}
++
++static BOOL gpu_is_apu( const struct gpu *gpu )
++{
++    struct get_gpu_info_params params;
++
++    return get_gpu_info( gpu->dxgi_adapter_desc.DeviceId, &params ) && params.is_apu;
++}
++
+ int CDECL ADL2_Main_Control_Destroy(ADL_CONTEXT_HANDLE ctx)
+ {
+     int i, j;
+@@ -1148,10 +1205,16 @@ int CDECL ADL2_Adapter_ASICFamilyType_Get(ADL_CONTEXT_HANDLE ctx, int adapter_in
+     if (asic_type == NULL || valids == NULL)
+         return ADL_ERR_NULL_POINTER;
+ 
++    if (adapter_index < 0 || adapter_index >= ctx->adapter_count)
++        return ADL_ERR_INVALID_ADL_IDX;
++
+     if (ctx->adapters[adapter_index].gpu->vendor_id != VENDOR_AMD)
+         return ADL_ERR_NOT_SUPPORTED;
+ 
+-    *asic_type = ADL_ASIC_DISCRETE;
++    if (gpu_is_apu(ctx->adapters[adapter_index].gpu))
++        *asic_type = ADL_ASIC_INTEGRATED | ADL_ASIC_FUSION;
++    else
++        *asic_type = ADL_ASIC_DISCRETE;
+     *valids = ADL_ASIC_MASK;
+ 
+     return ADL_OK;
+@@ -1256,14 +1319,16 @@ int CDECL ADL2_Adapter_Graphic_Core_Info_Get(ADL_CONTEXT_HANDLE context, int ada
+ /* documented in the "Linux Specific APIs" section, present and used on Windows */
+ int CDECL ADL2_Adapter_MemoryInfo_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, ADLMemoryInfo *mem_info)
+ {
+-    FIXME("ctx %p, adapter %d, mem_info %p stub.\n", ctx, adapter_index, mem_info);
++    FIXME("ctx %p, adapter %d, mem_info %p semi-stub.\n", ctx, adapter_index, mem_info);
+ 
+     if (mem_info == NULL) return ADL_ERR_NULL_POINTER;
+     if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_ADL_IDX;
+     if (ctx->adapters[adapter_index].gpu->vendor_id != VENDOR_AMD) return ADL_ERR;
+ 
++    memset(mem_info, 0, sizeof(*mem_info));
+     mem_info->iMemorySize = ctx->adapters[adapter_index].gpu->dxgi_adapter_desc.DedicatedVideoMemory;
+-    mem_info->iMemoryBandwidth = 256000; /* not exposed on Linux, probably needs a lookup table */
++    get_memory_type_and_bandwidth(ctx->adapters[adapter_index].gpu, mem_info->strMemoryType,
++            &mem_info->iMemoryBandwidth);
+ 
+     TRACE("iMemoryBandwidth %s, iMemorySize %s\n",
+             wine_dbgstr_longlong(mem_info->iMemoryBandwidth),
+@@ -1274,16 +1339,18 @@ int CDECL ADL2_Adapter_MemoryInfo_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index,
+ /* documented in the "Linux Specific APIs" section, present and used on Windows */
+ int CDECL ADL2_Adapter_MemoryInfo2_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, ADLMemoryInfo2 *mem_info)
+ {
+-    FIXME("ctx %p, adapter %d, mem_info %p stub.\n", ctx, adapter_index, mem_info);
++    FIXME("ctx %p, adapter %d, mem_info %p semi-stub.\n", ctx, adapter_index, mem_info);
+ 
+     if (mem_info == NULL) return ADL_ERR_NULL_POINTER;
+     if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_ADL_IDX;
+     if (ctx->adapters[adapter_index].gpu->vendor_id != VENDOR_AMD) return ADL_ERR;
+ 
++    memset(mem_info, 0, sizeof(*mem_info));
+     mem_info->iMemorySize = ctx->adapters[adapter_index].gpu->dxgi_adapter_desc.DedicatedVideoMemory;
+-    /* not exposed on Linux, probably needs a lookup table */
+-    mem_info->iMemoryBandwidth = 256000;
+-    strcpy(mem_info->strMemoryType, "GDDR6");
++    get_memory_type_and_bandwidth(ctx->adapters[adapter_index].gpu, mem_info->strMemoryType,
++            &mem_info->iMemoryBandwidth);
++    /* All of it is CPU visible: on APUs, and with resizable BAR as RADV uses it. */
++    mem_info->iVisibleMemorySize = mem_info->iMemorySize;
+ 
+     TRACE("iMemoryBandwidth %s, iMemorySize %s\n",
+             wine_dbgstr_longlong(mem_info->iMemoryBandwidth),
+@@ -1310,15 +1377,12 @@ int CDECL ADL2_Graphics_Platform_Get(ADL_CONTEXT_HANDLE ctx, int *platform)
+     {
+         if (ctx->gpus[i].vendor_id == VENDOR_AMD)
+         {
+-            *platform = GRAPHICS_PLATFORM_DESKTOP;
++            *platform = gpu_is_apu(&ctx->gpus[i]) ? GRAPHICS_PLATFORM_MOBILE : GRAPHICS_PLATFORM_DESKTOP;
+             break;
+         }
+     }
+ 
+-    /* NOTE: The real value can be obtained by doing:
+-     * 1. ioctl(DRM_AMDGPU_INFO) with AMDGPU_INFO_DEV_INFO - dev_info.ids_flags & AMDGPU_IDS_FLAGS_FUSION
+-     * 2. VkPhysicalDeviceType() if we ever want to use Vulkan directly
+-     */
++    /* APUs come from AMDGPU_INFO_DEV_INFO: dev_info.ids_flags & AMDGPU_IDS_FLAGS_FUSION */
+ 
+     return ADL_OK;
+ }
+--- /dev/null
++++ b/dlls/atiadlxx/unixlib.c
+@@ -0,0 +1,176 @@
++/*
++ * Unix library for atiadlxx functions
++ *
++ * Based on the amd_ags_x64 unix library by Paul Gofman for CodeWeavers.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++
++#include <xf86drm.h>
++#include <amdgpu_drm.h>
++#include <amdgpu.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++
++#include "wine/debug.h"
++
++#include "unixlib.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(atiadlxx);
++
++#define MAX_DEVICE_COUNT 64
++
++#ifndef AMDGPU_VRAM_TYPE_DDR5
++#   define AMDGPU_VRAM_TYPE_DDR5  10
++#endif
++#ifndef AMDGPU_VRAM_TYPE_LPDDR4
++#   define AMDGPU_VRAM_TYPE_LPDDR4 11
++#endif
++#ifndef AMDGPU_VRAM_TYPE_LPDDR5
++#   define AMDGPU_VRAM_TYPE_LPDDR5 12
++#endif
++
++static unsigned int device_count;
++static struct drm_amdgpu_info_device *amd_info;
++
++/* Same table as amd_ags_x64, from Mesa, based on MemoryOpsPerClockTable from PAL. */
++static uint32_t memory_ops_per_clock(uint32_t vram_type)
++{
++    switch (vram_type)
++    {
++    case AMDGPU_VRAM_TYPE_DDR2:
++    case AMDGPU_VRAM_TYPE_DDR3:
++    case AMDGPU_VRAM_TYPE_DDR4:
++    case AMDGPU_VRAM_TYPE_LPDDR4:
++    case AMDGPU_VRAM_TYPE_HBM:
++        return 2;
++    case AMDGPU_VRAM_TYPE_DDR5:
++    case AMDGPU_VRAM_TYPE_LPDDR5:
++    case AMDGPU_VRAM_TYPE_GDDR5:
++        return 4;
++    case AMDGPU_VRAM_TYPE_GDDR6:
++        return 16;
++    default:
++        return 0;
++    }
++}
++
++static NTSTATUS init( void *args )
++{
++    drmDevicePtr devices[MAX_DEVICE_COUNT];
++    amdgpu_device_handle h;
++    uint32_t major, minor;
++    int i, count, fd, ret;
++
++    device_count = 0;
++
++    if ((count = drmGetDevices(devices, MAX_DEVICE_COUNT)) <= 0)
++    {
++        WARN("drmGetDevices failed, err %d.\n", count);
++        return STATUS_UNSUCCESSFUL;
++    }
++    for (i = 0; i < count; ++i)
++    {
++        if (!devices[i] || !devices[i]->nodes[DRM_NODE_RENDER]) continue;
++        if ((fd = open(devices[i]->nodes[DRM_NODE_RENDER], O_RDONLY | O_CLOEXEC)) < 0)
++        {
++            WARN("Failed to open device %s, errno %d.\n", devices[i]->nodes[DRM_NODE_RENDER], errno);
++            continue;
++        }
++        if ((ret = amdgpu_device_initialize(fd, &major, &minor, &h)))
++        {
++            TRACE("Not an amdgpu device: %s, err %d.\n", devices[i]->nodes[DRM_NODE_RENDER], ret);
++            close(fd);
++            continue;
++        }
++        amd_info = realloc(amd_info, (device_count + 1) * sizeof(*amd_info));
++        /* Zero init: an older or newer kernel may fill in less or more of the structure. */
++        memset(&amd_info[device_count], 0, sizeof(*amd_info));
++        if (!(ret = amdgpu_query_info(h, AMDGPU_INFO_DEV_INFO, sizeof(*amd_info), &amd_info[device_count])))
++        {
++            TRACE("Device id %04x, ids_flags %#x, vram_type %u, vram_bit_width %u, max_memory_clock %u kHz.\n",
++                    amd_info[device_count].device_id, (unsigned int)amd_info[device_count].ids_flags,
++                    amd_info[device_count].vram_type, amd_info[device_count].vram_bit_width,
++                    (unsigned int)amd_info[device_count].max_memory_clock);
++            ++device_count;
++        }
++        else
++        {
++            WARN("amdgpu_query_info failed, ret %d.\n", ret);
++        }
++        amdgpu_device_deinitialize(h);
++        close(fd);
++    }
++    drmFreeDevices(devices, count);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS get_gpu_info( void *args )
++{
++    struct get_gpu_info_params *params = args;
++    const struct drm_amdgpu_info_device *info;
++    uint64_t max_memory_clock_khz;
++    unsigned int i;
++
++    for (i = 0; i < device_count; ++i)
++    {
++        if (amd_info[i].device_id != params->device_id) continue;
++        info = &amd_info[i];
++
++        params->is_apu = !!(info->ids_flags & AMDGPU_IDS_FLAGS_FUSION);
++        params->vram_type = info->vram_type;
++        /* Zero on Vangogh, use the same fallback as amd_ags_x64 and Mesa's ac_rgp.c. */
++        if (!(max_memory_clock_khz = info->max_memory_clock))
++            max_memory_clock_khz = 687000;
++        params->memory_bandwidth = (max_memory_clock_khz * memory_ops_per_clock(info->vram_type)
++                * info->vram_bit_width / 8 + 500) / 1000;
++        return STATUS_SUCCESS;
++    }
++    TRACE("Device %04x not found.\n", params->device_id);
++    return STATUS_NOT_FOUND;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    init,
++    get_gpu_info,
++};
++
++#ifdef _WIN64
++
++/* The parameters have the same layout on 32-bit. */
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    init,
++    get_gpu_info,
++};
++
++#endif
+--- /dev/null
++++ b/dlls/atiadlxx/unixlib.h
+@@ -0,0 +1,34 @@
++/*
++ * Unix library interface for atiadlxx
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wine/unixlib.h"
++
++enum atiadlxx_funcs
++{
++    unix_init,
++    unix_get_gpu_info,
++};
++
++struct get_gpu_info_params
++{
++    UINT32 device_id;
++    /* Output parameters. */
++    UINT32 is_apu;
++    UINT32 vram_type;           /* AMDGPU_VRAM_TYPE_* */
++    UINT32 memory_bandwidth;    /* MB/s, 0 if unknown */
++};

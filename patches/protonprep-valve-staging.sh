@@ -502,6 +502,10 @@ apply_all_in_dir() {
     echo "WINE: -HOTFIX- Keep builtin AMD AGS ahead of the native-version heuristic"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-keep-builtin-amd-ags-ahead-of-version-heuristic.patch"
 
+    # ADL reported GDDR6 at 256 GB/s, a discrete GPU and a desktop platform for every AMD GPU, APUs included (ROG Ally).
+    echo "WINE: -HOTFIX- atiadlxx: query amdgpu for the memory type, bandwidth and APUs"
+    apply_patch "../patches/wine-hotfixes/pending/atiadlxx-query-amdgpu-for-memory-info-and-apus.patch"
+
 ### END WINE HOTFIX/BACKPORT SECTION ###
 
 ### (2-6) WINE PENDING UPSTREAM SECTION ###
